@@ -1,0 +1,19 @@
+services:
+  ak-regrade:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      AK_DB_PATH: /data/ak.db
+      AK_SECRET_PATH: /data/credential_secret
+    volumes:
+      - ak-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  ak-data:

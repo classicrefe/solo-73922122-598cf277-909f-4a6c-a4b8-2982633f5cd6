@@ -1,0 +1,6 @@
+.git
+data
+tests
+scripts
+*.db
+credential_secret

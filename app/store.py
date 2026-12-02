@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -47,6 +48,12 @@ class Conflict(StoreError):
 
 
 class InvalidCredential(StoreError):
+    status_code = 403
+
+
+class TrialGateError(StoreError):
+    """A teacher lacks a passing trial qualification for the current sample."""
+
     status_code = 403
 
 
@@ -119,11 +126,79 @@ class Store:
                     issued_at   TEXT NOT NULL,
                     used_at     TEXT,
                     revoked_at  TEXT,
-                    score       REAL
+                    score       REAL,
+                    teacher_id      TEXT,
+                    sample_version  INTEGER,
+                    revoke_reason   TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_credentials_question
                     ON credentials(sheet_id, qid, status);
+
+                CREATE INDEX IF NOT EXISTS idx_credentials_qid_status
+                    ON credentials(qid, status);
+
+                -- 组长按题号维护的样题版本：每次首次设样 / 换样追加一行。
+                CREATE TABLE IF NOT EXISTS sample_versions (
+                    qid            TEXT NOT NULL,
+                    version        INTEGER NOT NULL,
+                    standard_score REAL NOT NULL,
+                    tolerance      REAL NOT NULL,
+                    image_sha      TEXT NOT NULL,
+                    fingerprint    TEXT NOT NULL,
+                    image          BLOB NOT NULL,
+                    leader_id      TEXT,
+                    created_at     TEXT NOT NULL,
+                    PRIMARY KEY (qid, version)
+                );
+
+                -- 每题当前生效的样题版本（试评启用开关：无行即未启用试评）。
+                CREATE TABLE IF NOT EXISTS samples (
+                    qid             TEXT PRIMARY KEY,
+                    current_version INTEGER NOT NULL,
+                    updated_at      TEXT NOT NULL,
+                    FOREIGN KEY (qid, current_version)
+                        REFERENCES sample_versions(qid, version)
+                );
+
+                -- 老师领取的试评单；绑定领取时的样题版本与题图，换样后旧单作废。
+                CREATE TABLE IF NOT EXISTS trial_slips (
+                    slip_id        TEXT PRIMARY KEY,
+                    teacher_id     TEXT NOT NULL,
+                    qid            TEXT NOT NULL,
+                    sample_version INTEGER NOT NULL,
+                    fingerprint    TEXT NOT NULL,
+                    status         TEXT NOT NULL
+                        CHECK (status IN ('issued', 'submitted', 'voided')),
+                    trial_score    REAL,
+                    diff           REAL,
+                    passed         INTEGER,
+                    created_at     TEXT NOT NULL,
+                    submitted_at   TEXT,
+                    voided_at      TEXT,
+                    void_reason    TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_trial_slips_teacher_q
+                    ON trial_slips(teacher_id, qid);
+
+                CREATE INDEX IF NOT EXISTS idx_trial_slips_q_version
+                    ON trial_slips(qid, sample_version, status);
+
+                -- 老师在某个样题版本上的通过资格；换样时该题有效资格全部 revoke。
+                CREATE TABLE IF NOT EXISTS qualifications (
+                    teacher_id     TEXT NOT NULL,
+                    qid            TEXT NOT NULL,
+                    sample_version INTEGER NOT NULL,
+                    slip_id        TEXT NOT NULL,
+                    status         TEXT NOT NULL CHECK (status IN ('valid', 'revoked')),
+                    passed_at      TEXT NOT NULL,
+                    revoked_at     TEXT,
+                    PRIMARY KEY (teacher_id, qid, sample_version)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_qualifications_q_status
+                    ON qualifications(qid, status);
 
                 CREATE TABLE IF NOT EXISTS submissions (
                     submission_id TEXT PRIMARY KEY,
@@ -136,6 +211,20 @@ class Store:
                 );
                 """
             )
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after the initial archive schema."""
+        with self._connect() as conn:
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(credentials)")}
+            additions = {
+                "teacher_id": "ALTER TABLE credentials ADD COLUMN teacher_id TEXT",
+                "sample_version": "ALTER TABLE credentials ADD COLUMN sample_version INTEGER",
+                "revoke_reason": "ALTER TABLE credentials ADD COLUMN revoke_reason TEXT",
+            }
+            for name, ddl in additions.items():
+                if name not in cols:
+                    conn.execute(ddl)
 
     def _load_or_create_secret(self) -> bytes:
         if self.secret_path.exists():
@@ -277,8 +366,33 @@ class Store:
         }
 
     # ---------------------------------------------------------------- grading
-    def issue_credential(self, sheet_id: str, qid: str) -> tuple[str, str, float | None, str | None]:
-        """Issue a credential bound to the current crop of one question."""
+    def _current_sample_version(self, conn: sqlite3.Connection, qid: str) -> int | None:
+        row = conn.execute("SELECT current_version FROM samples WHERE qid=?", (qid,)).fetchone()
+        return row["current_version"] if row is not None else None
+
+    def _valid_qualification(
+        self, conn: sqlite3.Connection, teacher_id: str, qid: str, sample_version: int
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM qualifications "
+            "WHERE teacher_id=? AND qid=? AND sample_version=? AND status='valid'",
+            (teacher_id, qid, sample_version),
+        ).fetchone()
+
+    def issue_credential(
+        self, sheet_id: str, qid: str, teacher_id: str | None = None
+    ) -> tuple[str, str, float | None, str | None, str | None, int | None]:
+        """Issue a credential bound to the current crop of one question.
+
+        When a current trial sample exists for ``qid`` (试评已启用), the caller
+        must supply the teacher's employee id and that teacher must hold a valid
+        pass for the *current* sample version.  Questions without a sample keep
+        the original open claim behaviour.
+        """
+        teacher_id = teacher_id.strip() if isinstance(teacher_id, str) else None
+        if teacher_id:
+            if len(teacher_id) > 64:
+                raise StoreError("工号长度不能超过 64 个字符")
         with self._lock:
             with self._connect() as conn:
                 row = conn.execute(
@@ -289,14 +403,36 @@ class Store:
                 ).fetchone()
                 if row is None:
                     raise NotFound("题号不存在")
+
+                sample_version = self._current_sample_version(conn, qid)
+                bound_teacher: str | None = None
+                if sample_version is not None:
+                    if not teacher_id:
+                        raise TrialGateError(
+                            f"题 {qid} 已启用试评，领取正式凭据必须报工号；"
+                            "请先通过当前样题的试评"
+                        )
+                    qual = self._valid_qualification(conn, teacher_id, qid, sample_version)
+                    if qual is None:
+                        raise TrialGateError(
+                            f"工号 {teacher_id} 尚未通过题 {qid} 当前样题（v{sample_version}）"
+                            "的试评，不能领取本题正式凭据"
+                        )
+                    bound_teacher = teacher_id
+
                 payload = self._credential_payload(sheet_id, qid, row["fingerprint"])
                 credential = f"{payload}|{self._sign(payload)}"
                 conn.execute(
-                    "INSERT INTO credentials(credential, sheet_id, qid, fingerprint, status, issued_at) "
-                    "VALUES (?,?,?,?,'active',?)",
-                    (credential, sheet_id, qid, row["fingerprint"], now_iso()),
+                    "INSERT INTO credentials(credential, sheet_id, qid, fingerprint, status, "
+                    "issued_at, teacher_id, sample_version) "
+                    "VALUES (?,?,?,?,'active',?,?,?)",
+                    (credential, sheet_id, qid, row["fingerprint"], now_iso(),
+                     bound_teacher, sample_version),
                 )
-                return credential, row["fingerprint"], row["score"], row["graded_at"]
+                return (
+                    credential, row["fingerprint"], row["score"], row["graded_at"],
+                    bound_teacher, sample_version,
+                )
 
     def record_score(self, sheet_id: str, qid: str, score: float, credential: str) -> dict:
         if not self.verify_signature(credential):
@@ -320,6 +456,19 @@ class Store:
                     raise NotFound("题号不存在")
                 if state["fingerprint"] != cred["fingerprint"]:
                     raise InvalidCredential("凭据对应的图像已变化，请重新领取")
+                # 录分时仍要核验凭据绑定的试评资格：样题更换后旧资格/旧凭据
+                # 已在设样事务中作废，这里再做一次纵深校验。
+                sample_version = self._current_sample_version(conn, qid)
+                if sample_version is not None:
+                    if not cred["teacher_id"] or cred["sample_version"] is None:
+                        raise InvalidCredential("该题已启用试评，此凭据未绑定老师工号与通过资格")
+                    if cred["sample_version"] != sample_version:
+                        raise InvalidCredential("凭据绑定的样题版本已更换，请通过新样题后重新领取凭据")
+                    qual = self._valid_qualification(
+                        conn, cred["teacher_id"], qid, sample_version
+                    )
+                    if qual is None:
+                        raise InvalidCredential("凭据绑定的试评资格已失效，请重新通过当前样题")
                 ts = now_iso()
                 conn.execute(
                     "UPDATE credentials SET status='used', used_at=?, score=? WHERE credential=?",
@@ -357,19 +506,57 @@ class Store:
                 (cred["sheet_id"], cred["qid"]),
             ).fetchone()
             fingerprint_matches = bool(state and state["fingerprint"] == cred["fingerprint"])
+
+            # 试评资格绑定核验：题有当前样题时，凭据必须绑定工号且对应版本的
+            # 通过资格仍然有效（换样会同时作废旧凭据与旧资格）。
+            current_version = self._current_sample_version(conn, cred["qid"])
+            keys = cred.keys()
+            teacher_id = cred["teacher_id"] if "teacher_id" in keys else None
+            bound_version = cred["sample_version"] if "sample_version" in keys else None
+            revoke_reason = cred["revoke_reason"] if "revoke_reason" in keys else None
+            qualification_status: str | None = None
+            qualification_valid = False
+            if teacher_id and bound_version is not None:
+                qrow = conn.execute(
+                    "SELECT status FROM qualifications "
+                    "WHERE teacher_id=? AND qid=? AND sample_version=?",
+                    (teacher_id, cred["qid"], bound_version),
+                ).fetchone()
+                if qrow is not None:
+                    qualification_status = qrow["status"]
+                    qualification_valid = (
+                        qrow["status"] == "valid" and current_version == bound_version
+                    )
+
+            trial_gate_ok = True
+            trial_gate_reason: str | None = None
+            if current_version is not None:
+                if not teacher_id or bound_version is None:
+                    trial_gate_ok = False
+                    trial_gate_reason = "该题已启用试评，凭据未绑定老师工号与通过资格"
+                elif not qualification_valid:
+                    trial_gate_ok = False
+                    trial_gate_reason = "凭据绑定的试评资格已失效（样题已更换或资格被作废）"
+
             usable = (
                 signature_valid
                 and cred["status"] == "active"
                 and fingerprint_matches
+                and trial_gate_ok
             )
-            if cred["status"] == "revoked":
-                reason = "图像变更，凭据已失效"
-            elif cred["status"] == "used":
+            if cred["status"] == "used":
                 reason = "凭据已用于录分"
+            elif cred["status"] == "revoked":
+                if revoke_reason in ("sample_set", "sample_replaced"):
+                    reason = "样题已设置或更换，该题未用正式凭据已失效，不可录分"
+                else:
+                    reason = "图像变更，凭据已失效"
             elif not signature_valid:
                 reason = "凭据签名无效"
             elif not fingerprint_matches:
                 reason = "凭据对应的图像已变化"
+            elif not trial_gate_ok:
+                reason = trial_gate_reason or "试评资格核验未通过"
             else:
                 reason = "凭据有效"
             return {
@@ -383,6 +570,12 @@ class Store:
                 "recorded_score": cred["score"],
                 "issued_at": cred["issued_at"],
                 "reason": reason,
+                "teacher_id": teacher_id,
+                "sample_version": bound_version,
+                "current_sample_version": current_version,
+                "qualification_status": qualification_status,
+                "trial_qualified": qualification_valid,
+                "revoke_reason": revoke_reason,
             }
 
     # ------------------------------------------------------------------ rescans
@@ -503,3 +696,366 @@ class Store:
                 (sheet_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    # ============================================================ trial samples
+    @staticmethod
+    def _require_qid(qid: str) -> str:
+        qid = (qid or "").strip()
+        if not qid or len(qid) > 64:
+            raise StoreError("题号必须为 1-64 个字符")
+        return qid
+
+    @staticmethod
+    def _require_teacher_id(teacher_id: str) -> str:
+        teacher_id = (teacher_id or "").strip()
+        if not teacher_id or len(teacher_id) > 64:
+            raise StoreError("工号必须为 1-64 个字符")
+        return teacher_id
+
+    def set_sample(
+        self,
+        qid: str,
+        image_bytes: bytes,
+        width: int,
+        height: int,
+        fingerprint: str,
+        standard_score: float,
+        tolerance: float,
+        leader_id: str | None = None,
+    ) -> dict:
+        """Create the first sample for a qid or replace its current sample.
+
+        The whole state transition is one transaction under the store lock:
+
+        * append a new ``sample_versions`` row and point ``samples`` at it;
+        * revoke every **unused** (``active``) official credential for the qid
+          across all sheets (used credentials and recorded scores are untouched);
+        * on replacement, void outstanding old trial slips and revoke the qid's
+          valid pass qualifications.
+
+        Image validation and score parsing happen in the API layer before this
+        call, so a failed 设样 never reaches this transaction and the previous
+        state is preserved.
+        """
+        qid = self._require_qid(qid)
+        if not (math.isfinite(standard_score) and standard_score >= 0):
+            raise StoreError("标准分必须是非负有限数值")
+        if not (math.isfinite(tolerance) and tolerance >= 0):
+            raise StoreError("允许分差必须是非负有限数值")
+        leader_id = leader_id.strip() if isinstance(leader_id, str) and leader_id.strip() else None
+        ts = now_iso()
+        with self._lock:
+            with self._connect() as conn:
+                existing = conn.execute(
+                    "SELECT current_version FROM samples WHERE qid=?", (qid,)
+                ).fetchone()
+                action = "replaced" if existing is not None else "created"
+                version = (existing["current_version"] + 1) if existing is not None else 1
+                conn.execute(
+                    "INSERT INTO sample_versions(qid, version, standard_score, tolerance, "
+                    "image_sha, fingerprint, image, leader_id, created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (qid, version, standard_score, tolerance, sha256_hex(image_bytes),
+                     fingerprint, image_bytes, leader_id, ts),
+                )
+                conn.execute(
+                    "INSERT INTO samples(qid, current_version, updated_at) VALUES (?,?,?) "
+                    "ON CONFLICT(qid) DO UPDATE SET current_version=excluded.current_version, "
+                    "updated_at=excluded.updated_at",
+                    (qid, version, ts),
+                )
+
+                cred_cur = conn.execute(
+                    "UPDATE credentials SET status='revoked', revoked_at=?, revoke_reason=? "
+                    "WHERE qid=? AND status='active'",
+                    (ts, "sample_set" if action == "created" else "sample_replaced", qid),
+                )
+                revoked_credentials = cred_cur.rowcount
+
+                slip_cur = conn.execute(
+                    "UPDATE trial_slips SET status='voided', voided_at=?, void_reason=? "
+                    "WHERE qid=? AND sample_version<? AND status='issued'",
+                    (ts, f"样题已更换为 v{version}，旧试评单作废", qid, version),
+                )
+                voided_slips = slip_cur.rowcount
+
+                qual_cur = conn.execute(
+                    "UPDATE qualifications SET status='revoked', revoked_at=? "
+                    "WHERE qid=? AND status='valid'",
+                    (ts, qid),
+                )
+                revoked_qualifications = qual_cur.rowcount
+
+                return {
+                    "action": action,
+                    "qid": qid,
+                    "version": version,
+                    "standard_score": standard_score,
+                    "tolerance": tolerance,
+                    "width": width,
+                    "height": height,
+                    "fingerprint": fingerprint,
+                    "image_sha256": sha256_hex(image_bytes),
+                    "leader_id": leader_id,
+                    "created_at": ts,
+                    "revoked_active_credentials": revoked_credentials,
+                    "voided_trial_slips": voided_slips,
+                    "revoked_qualifications": revoked_qualifications,
+                }
+
+    def list_samples(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT s.qid, s.current_version, s.updated_at, v.standard_score, v.tolerance, "
+                "v.fingerprint, v.image_sha, v.created_at AS version_created_at, v.leader_id, "
+                "length(v.image) AS image_bytes "
+                "FROM samples s JOIN sample_versions v "
+                "ON v.qid=s.qid AND v.version=s.current_version ORDER BY s.qid"
+            ).fetchall()
+            result = []
+            for row in rows:
+                item = dict(row)
+                item["trial_enabled"] = True
+                item["pass_count"] = conn.execute(
+                    "SELECT COUNT(*) AS n FROM qualifications WHERE qid=? AND status='valid'",
+                    (row["qid"],),
+                ).fetchone()["n"]
+                item["slip_count"] = conn.execute(
+                    "SELECT COUNT(*) AS n FROM trial_slips WHERE qid=?", (row["qid"],)
+                ).fetchone()["n"]
+                result.append(item)
+            return result
+
+    def get_sample(self, qid: str) -> dict:
+        qid = self._require_qid(qid)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT s.qid, s.current_version, s.updated_at, v.standard_score, v.tolerance, "
+                "v.fingerprint, v.image_sha, v.created_at AS version_created_at, v.leader_id, "
+                "length(v.image) AS image_bytes "
+                "FROM samples s JOIN sample_versions v "
+                "ON v.qid=s.qid AND v.version=s.current_version WHERE s.qid=?",
+                (qid,),
+            ).fetchone()
+            if row is None:
+                raise NotFound(f"题号 {qid} 尚未设置样题")
+            item = dict(row)
+            item["trial_enabled"] = True
+            item["versions"] = [
+                r["version"] for r in conn.execute(
+                    "SELECT version FROM sample_versions WHERE qid=? ORDER BY version", (qid,)
+                ).fetchall()
+            ]
+            return item
+
+    def sample_image(self, qid: str) -> tuple[bytes, str, int]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT v.image, v.fingerprint, v.version "
+                "FROM samples s JOIN sample_versions v "
+                "ON v.qid=s.qid AND v.version=s.current_version WHERE s.qid=?",
+                (qid,),
+            ).fetchone()
+        if row is None:
+            raise NotFound(f"题号 {qid} 尚未设置样题")
+        return row["image"], row["fingerprint"], row["version"]
+
+    # ============================================================== trial slips
+    def claim_trial_slip(self, qid: str, teacher_id: str) -> dict:
+        qid = self._require_qid(qid)
+        teacher_id = self._require_teacher_id(teacher_id)
+        with self._lock:
+            with self._connect() as conn:
+                sample = conn.execute(
+                    "SELECT v.version, v.fingerprint, v.image "
+                    "FROM samples s JOIN sample_versions v "
+                    "ON v.qid=s.qid AND v.version=s.current_version WHERE s.qid=?",
+                    (qid,),
+                ).fetchone()
+                if sample is None:
+                    raise NotFound(f"题号 {qid} 尚未设置样题，不能领取试评单")
+                slip_id = "TS-" + secrets.token_hex(12)
+                ts = now_iso()
+                conn.execute(
+                    "INSERT INTO trial_slips(slip_id, teacher_id, qid, sample_version, "
+                    "fingerprint, status, created_at) VALUES (?,?,?,?,?,'issued',?)",
+                    (slip_id, teacher_id, qid, sample["version"], sample["fingerprint"], ts),
+                )
+                return {
+                    "slip_id": slip_id,
+                    "teacher_id": teacher_id,
+                    "qid": qid,
+                    "sample_version": sample["version"],
+                    "fingerprint": sample["fingerprint"],
+                    "status": "issued",
+                    "created_at": ts,
+                    "image": sample["image"],
+                }
+
+    def get_trial_slip_row(self, slip_id: str) -> sqlite3.Row:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM trial_slips WHERE slip_id=?", (slip_id,)).fetchone()
+        if row is None:
+            raise NotFound("试评单不存在")
+        return row
+
+    def trial_slip_view(self, slip_id: str) -> dict:
+        row = self.get_trial_slip_row(slip_id)
+        view = {k: row[k] for k in row.keys() if k != "image"}
+        with self._connect() as conn:
+            version = conn.execute(
+                "SELECT standard_score, tolerance FROM sample_versions "
+                "WHERE qid=? AND version=?",
+                (row["qid"], row["sample_version"]),
+            ).fetchone()
+            current = self._current_sample_version(conn, row["qid"])
+        view["standard_score"] = version["standard_score"] if version else None
+        view["tolerance"] = version["tolerance"] if version else None
+        view["current_sample_version"] = current
+        view["sample_version_current"] = current == row["sample_version"]
+        return view
+
+    def slip_image(self, slip_id: str) -> tuple[bytes, str]:
+        row = self.get_trial_slip_row(slip_id)
+        with self._connect() as conn:
+            version = conn.execute(
+                "SELECT image FROM sample_versions WHERE qid=? AND version=?",
+                (row["qid"], row["sample_version"]),
+            ).fetchone()
+        if version is None:
+            raise NotFound("试评单绑定的样题图不存在")
+        return version["image"], row["fingerprint"]
+
+    def list_trial_slips(
+        self, teacher_id: str | None = None, qid: str | None = None,
+        status: str | None = None,
+    ) -> list[dict]:
+        sql = "SELECT * FROM trial_slips WHERE 1=1"
+        params: list = []
+        if teacher_id:
+            sql += " AND teacher_id=?"
+            params.append(teacher_id.strip())
+        if qid:
+            sql += " AND qid=?"
+            params.append(qid.strip())
+        if status:
+            if status not in ("issued", "submitted", "voided"):
+                raise StoreError("试评单状态非法")
+            sql += " AND status=?"
+            params.append(status)
+        sql += " ORDER BY created_at"
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [{k: r[k] for k in r.keys()} for r in rows]
+
+    def submit_trial_grade(self, slip_id: str, score: float) -> dict:
+        if not (math.isfinite(score) and score >= 0):
+            raise StoreError("试评分必须是非负有限数值")
+        with self._lock:
+            with self._connect() as conn:
+                slip = conn.execute(
+                    "SELECT * FROM trial_slips WHERE slip_id=?", (slip_id,)
+                ).fetchone()
+                if slip is None:
+                    raise NotFound("试评单不存在")
+                if slip["status"] == "submitted":
+                    raise Conflict("该试评单已提交试评分，不能重复提交")
+                if slip["status"] == "voided":
+                    raise Conflict(
+                        f"试评单已作废（{slip['void_reason'] or '样题已更换'}），"
+                        "换样后的迟交试评无效"
+                    )
+                version = conn.execute(
+                    "SELECT standard_score, tolerance FROM sample_versions "
+                    "WHERE qid=? AND version=?",
+                    (slip["qid"], slip["sample_version"]),
+                ).fetchone()
+                if version is None:
+                    raise Conflict("试评单绑定的样题版本已不存在")
+                current_version = self._current_sample_version(conn, slip["qid"])
+                if current_version != slip["sample_version"]:
+                    conn.execute(
+                        "UPDATE trial_slips SET status='voided', voided_at=?, "
+                        "void_reason='样题已更换，迟交试评作废' WHERE slip_id=?",
+                        (now_iso(), slip_id),
+                    )
+                    raise Conflict("样题已更换，该试评单已失效，迟交试评不予受理")
+
+                standard = version["standard_score"]
+                tolerance = version["tolerance"]
+                diff = abs(score - standard)
+                # 容忍 JSON 浮点误差；边界“相差恰好等于允许值”算通过。
+                passed = diff <= tolerance + 1e-9 * max(
+                    1.0, abs(standard), abs(tolerance), abs(score)
+                )
+                ts = now_iso()
+                conn.execute(
+                    "UPDATE trial_slips SET status='submitted', trial_score=?, diff=?, "
+                    "passed=?, submitted_at=? WHERE slip_id=?",
+                    (score, diff, 1 if passed else 0, ts, slip_id),
+                )
+                qualification = None
+                if passed:
+                    conn.execute(
+                        "INSERT INTO qualifications(teacher_id, qid, sample_version, slip_id, "
+                        "status, passed_at) VALUES (?,?,?,?,'valid',?) "
+                        "ON CONFLICT(teacher_id, qid, sample_version) DO UPDATE SET "
+                        "slip_id=excluded.slip_id, status='valid', passed_at=excluded.passed_at, "
+                        "revoked_at=NULL",
+                        (slip["teacher_id"], slip["qid"], slip["sample_version"], slip_id, ts),
+                    )
+                    qualification = {
+                        "teacher_id": slip["teacher_id"],
+                        "qid": slip["qid"],
+                        "sample_version": slip["sample_version"],
+                        "status": "valid",
+                        "passed_at": ts,
+                    }
+                return {
+                    "slip_id": slip_id,
+                    "teacher_id": slip["teacher_id"],
+                    "qid": slip["qid"],
+                    "sample_version": slip["sample_version"],
+                    "trial_score": score,
+                    "standard_score": standard,
+                    "tolerance": tolerance,
+                    "diff": diff,
+                    "passed": bool(passed),
+                    "submitted_at": ts,
+                    "qualification": qualification,
+                    "message": (
+                        "试评通过，已获得本题当前样题的正式领题资格"
+                        if passed
+                        else "试评分与标准分相差超过允许分差，未通过；可重新领单试评"
+                    ),
+                }
+
+    def teacher_qualifications(self, teacher_id: str) -> list[dict]:
+        teacher_id = self._require_teacher_id(teacher_id)
+        with self._connect() as conn:
+            samples = conn.execute("SELECT qid, current_version FROM samples ORDER BY qid").fetchall()
+            result = []
+            for sample in samples:
+                qid = sample["qid"]
+                current_version = sample["current_version"]
+                qual = conn.execute(
+                    "SELECT * FROM qualifications WHERE teacher_id=? AND qid=? "
+                    "ORDER BY sample_version DESC LIMIT 1",
+                    (teacher_id, qid),
+                ).fetchone()
+                result.append({
+                    "teacher_id": teacher_id,
+                    "qid": qid,
+                    "current_sample_version": current_version,
+                    "qualified": bool(
+                        qual is not None
+                        and qual["status"] == "valid"
+                        and qual["sample_version"] == current_version
+                    ),
+                    "sample_version": qual["sample_version"] if qual else None,
+                    "status": qual["status"] if qual else None,
+                    "passed_at": qual["passed_at"] if qual else None,
+                    "slip_id": qual["slip_id"] if qual else None,
+                })
+            return result
+

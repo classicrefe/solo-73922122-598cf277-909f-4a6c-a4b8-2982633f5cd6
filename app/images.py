@@ -72,6 +72,13 @@ def crop_fingerprint(image: Image.Image, box: dict) -> str:
     return hashlib.sha256(crop.tobytes()).hexdigest()
 
 
+def image_fingerprint(image: Image.Image) -> str:
+    """Hash the decoded pixels of a whole 8-bit grayscale image (the 样题)."""
+    if image.mode != "L":
+        raise ImageValidationError("指纹计算要求 8 位灰度图")
+    return hashlib.sha256(image.tobytes()).hexdigest()
+
+
 def crop_png_bytes(image: Image.Image, box: dict) -> bytes:
     crop = crop_box(image, box)
     output = io.BytesIO()
